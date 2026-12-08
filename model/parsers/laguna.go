@@ -199,9 +199,13 @@ func (p *LagunaParser) consumeThinking(done bool) (bool, string) {
 	}
 
 	overlapLen := max(overlap(acc, lagunaThinkingCloseTag), overlap(acc, lagunaToolCallOpenTag))
-	trailingLen := trailingWhitespaceLen(acc)
-	keep := max(overlapLen, trailingLen)
-	if keep > 0 && keep < len(acc) {
+	// Withhold a trailing partial tag plus any whitespace before it (a
+	// completed tag would trim that whitespace), or trailing whitespace alone.
+	keep := trailingWhitespaceLen(acc)
+	if overlapLen > 0 {
+		keep = overlapLen + trailingWhitespaceLen(acc[:len(acc)-overlapLen])
+	}
+	if keep < len(acc) {
 		emit := acc[:len(acc)-keep]
 		p.buffer.Reset()
 		p.buffer.WriteString(acc[len(acc)-keep:])
@@ -232,15 +236,6 @@ func (p *LagunaParser) consumeContent(done bool) (bool, string, []api.ToolCall, 
 			p.state = lagunaParserStateThinking
 			p.allowLeadingThinkOpen = false
 			return true, content, nil, nil
-		}
-		if !done {
-			overlapLen := overlap(acc, lagunaThinkingOpenTag)
-			if overlapLen > 0 && overlapLen < len(acc) {
-				content := acc[:len(acc)-overlapLen]
-				p.buffer.Reset()
-				p.buffer.WriteString(acc[len(acc)-overlapLen:])
-				return content != "", content, nil, nil
-			}
 		}
 	}
 	if p.thinkingEnabled {
@@ -282,6 +277,7 @@ func (p *LagunaParser) consumeContent(done bool) (bool, string, []api.ToolCall, 
 				after := strings.TrimLeftFunc(afterOpen[closeIdx+len(lagunaUserCloseTag):], unicode.IsSpace)
 				p.buffer.Reset()
 				p.buffer.WriteString(after)
+				p.atContentStart = true
 				return true, before, []api.ToolCall{call}, nil
 			}
 		} else if !done {
@@ -316,8 +312,12 @@ func (p *LagunaParser) consumeContent(done bool) (bool, string, []api.ToolCall, 
 	if p.thinkingSuppressed {
 		overlapLen = max(overlapLen, overlap(acc, lagunaThinkingCloseTag))
 	}
-	trailingLen := trailingWhitespaceLen(acc)
-	keep := max(overlapLen, trailingLen)
+	// Withhold a trailing partial tag plus any whitespace before it (a
+	// completed tag would trim that whitespace), or trailing whitespace alone.
+	keep := trailingWhitespaceLen(acc)
+	if overlapLen > 0 {
+		keep = overlapLen + trailingWhitespaceLen(acc[:len(acc)-overlapLen])
+	}
 	if keep > 0 && keep < len(acc) {
 		emit := acc[:len(acc)-keep]
 		p.buffer.Reset()
@@ -472,6 +472,9 @@ func (p *LagunaParser) consumeTool(done bool) (bool, api.ToolCall, error) {
 		p.buffer.Reset()
 		p.buffer.WriteString(after)
 		p.state = lagunaParserStateContent
+		// Drop whitespace after the tool call even when it arrives in a
+		// later chunk.
+		p.atContentStart = true
 		call, err := parseLagunaToolCall(raw, p.tools)
 		if err != nil {
 			return false, api.ToolCall{}, err

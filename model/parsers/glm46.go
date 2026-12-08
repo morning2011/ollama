@@ -22,6 +22,7 @@ const (
 	glm46ParserState_CollectingContent
 	glm46ParserState_ToolStartedEatingWhitespace
 	glm46ParserState_CollectingToolContent
+	glm46ParserState_ToolDoneEatingWhitespace
 )
 
 const (
@@ -369,15 +370,22 @@ func (p *GLM46Parser) eat() ([]glm46Event, bool) {
 	case glm46ParserState_ToolStartedEatingWhitespace:
 		return p.eatLeadingWhitespaceAndTransitionTo(glm46ParserState_CollectingToolContent)
 
+	case glm46ParserState_ToolDoneEatingWhitespace:
+		return p.eatLeadingWhitespaceAndTransitionTo(glm46ParserState_CollectingContent)
+
 	case glm46ParserState_CollectingToolContent:
 		acc := p.buffer.String()
 		if strings.Contains(acc, glm46ToolCloseTag) {
-			toolContent, _ := glm46SplitAtTag(p, glm46ToolCloseTag, true)
+			toolContent, remaining := glm46SplitAtTag(p, glm46ToolCloseTag, true)
 			if len(toolContent) == 0 {
 				slog.Warn("glm46 tool call closing tag found but no content before it")
 			}
 			events = append(events, glm46EventRawToolCall{raw: toolContent})
-			p.state = glm46ParserState_CollectingContent
+			if remaining == "" {
+				p.state = glm46ParserState_ToolDoneEatingWhitespace
+			} else {
+				p.state = glm46ParserState_CollectingContent
+			}
 			return events, true
 		} else {
 			// Keep accumulating - tool calls are not streamed

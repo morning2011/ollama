@@ -151,6 +151,14 @@ func (p *LFM2Parser) Add(s string, done bool) (content string, thinking string, 
 		}
 	}
 
+	// On the final chunk, flush any withheld trailing content (partial
+	// <|tool_call_start|> that can never complete, or ambiguous trailing
+	// whitespace).
+	if done && p.state == LFM2CollectingContent {
+		contentSb.WriteString(p.buffer.String())
+		p.buffer.Reset()
+	}
+
 	// Fallback for models that emit bare tool calls without <|tool_call_*|> wrappers.
 	if done && len(toolCalls) == 0 && p.hasTools {
 		candidate := strings.TrimSpace(contentSb.String())
@@ -323,10 +331,31 @@ func (p *LFM2Parser) eat() ([]lfm2Event, bool) {
 				events = append(events, lfm2EventContent{content: contentBefore})
 			}
 			return events, true
-		} else { // otherwise its content
+		} else if overlapLen := overlap(bufStr, lfm2ToolCallStartTag); overlapLen > 0 { // partial <|tool_call_start|>
+			beforePartialTag := bufStr[:len(bufStr)-overlapLen]
+			trailingLen := trailingWhitespaceLen(beforePartialTag)
+			ambiguousStart := len(beforePartialTag) - trailingLen
+
+			unambiguous := bufStr[:ambiguousStart]
+			ambiguous := bufStr[ambiguousStart:]
 			p.buffer.Reset()
-			if len(bufStr) > 0 {
-				events = append(events, lfm2EventContent{content: bufStr})
+			p.buffer.WriteString(ambiguous)
+			if len(unambiguous) > 0 {
+				events = append(events, lfm2EventContent{content: unambiguous})
+			}
+			return events, false
+		} else { // otherwise its content
+			// Withhold trailing whitespace: a following <|tool_call_start|>
+			// would trim it, so it is ambiguous until more input arrives.
+			whitespaceLen := trailingWhitespaceLen(bufStr)
+			ambiguousStart := len(bufStr) - whitespaceLen
+
+			unambiguous := bufStr[:ambiguousStart]
+			ambiguous := bufStr[ambiguousStart:]
+			p.buffer.Reset()
+			p.buffer.WriteString(ambiguous)
+			if len(unambiguous) > 0 {
+				events = append(events, lfm2EventContent{content: unambiguous})
 			}
 			return events, false
 		}
@@ -346,6 +375,9 @@ func (p *LFM2Parser) eat() ([]lfm2Event, bool) {
 					// No more tool calls, go back to content
 					remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
 					p.state = LFM2CollectingContent
+					// Drop whitespace after the tool call even when it
+					// arrives in a later chunk.
+					p.needsContentLeadingTrim = true
 				}
 
 				p.buffer.Reset()

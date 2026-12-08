@@ -36,6 +36,10 @@ type CogitoParser struct {
 	state     CogitoParserState
 	buffer    strings.Builder
 	callIndex int
+	// eatLeadingWhitespace is set when entering content mode right after a
+	// thinking, tool-calls, or tool-outputs section so whitespace following
+	// the closing tag is dropped even when it arrives in a later chunk.
+	eatLeadingWhitespace bool
 }
 
 func (p *CogitoParser) HasToolSupport() bool {
@@ -138,6 +142,13 @@ func (p *CogitoParser) Add(s string, done bool) (content string, thinking string
 		}
 	}
 
+	// On the final chunk, flush any withheld trailing content (partial tag
+	// that can never complete, or ambiguous trailing whitespace).
+	if done && p.state == CogitoCollectingContent {
+		contentSb.WriteString(p.buffer.String())
+		p.buffer.Reset()
+	}
+
 	for i := range toolCalls {
 		toolCalls[i].Function.Index = p.callIndex
 		p.callIndex++
@@ -181,6 +192,7 @@ func (p *CogitoParser) eat() ([]cogitoEvent, bool) {
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
 			p.state = CogitoCollectingContent
+			p.eatLeadingWhitespace = true
 
 			if len(thinking) > 0 {
 				events = append(events, cogitoEventThinkingContent{content: thinking})
@@ -214,6 +226,16 @@ func (p *CogitoParser) eat() ([]cogitoEvent, bool) {
 		}
 
 	case CogitoCollectingContent:
+		if p.eatLeadingWhitespace {
+			trimmed := strings.TrimLeftFunc(bufStr, unicode.IsSpace)
+			p.buffer.Reset()
+			p.buffer.WriteString(trimmed)
+			if trimmed == "" {
+				return events, false
+			}
+			p.eatLeadingWhitespace = false
+			bufStr = trimmed
+		}
 		switch {
 		case strings.Contains(bufStr, cogitoToolCallsBeginTag): // content[<｜tool▁calls▁begin｜>] -> tool calls
 			split := strings.SplitN(bufStr, cogitoToolCallsBeginTag, 2)
@@ -242,9 +264,32 @@ func (p *CogitoParser) eat() ([]cogitoEvent, bool) {
 			}
 			return events, true
 		default: // otherwise its content
+			// Withhold a trailing partial tag (plus any whitespace before it,
+			// which a completed tag would trim) so split tags are still
+			// recognized; emit everything unambiguous.
+			if overlapLen := max(overlap(bufStr, cogitoToolCallsBeginTag), overlap(bufStr, cogitoToolOutputsBeginTag)); overlapLen > 0 {
+				beforePartialTag := bufStr[:len(bufStr)-overlapLen]
+				trailingLen := trailingWhitespaceLen(beforePartialTag)
+				ambiguousStart := len(beforePartialTag) - trailingLen
+
+				unambiguous := bufStr[:ambiguousStart]
+				ambiguous := bufStr[ambiguousStart:]
+				p.buffer.Reset()
+				p.buffer.WriteString(ambiguous)
+				if len(unambiguous) > 0 {
+					events = append(events, cogitoEventContent{content: unambiguous})
+				}
+				return events, false
+			}
+
+			whitespaceLen := trailingWhitespaceLen(bufStr)
+			ambiguousStart := len(bufStr) - whitespaceLen
+			unambiguous := bufStr[:ambiguousStart]
+			ambiguous := bufStr[ambiguousStart:]
 			p.buffer.Reset()
-			if len(bufStr) > 0 {
-				events = append(events, cogitoEventContent{content: bufStr})
+			p.buffer.WriteString(ambiguous)
+			if len(unambiguous) > 0 {
+				events = append(events, cogitoEventContent{content: unambiguous})
 			}
 			return events, false
 		}
@@ -276,6 +321,7 @@ func (p *CogitoParser) eat() ([]cogitoEvent, bool) {
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
 			p.state = CogitoCollectingContent
+			p.eatLeadingWhitespace = true
 
 			return events, true
 		}
@@ -303,6 +349,7 @@ func (p *CogitoParser) eat() ([]cogitoEvent, bool) {
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
 			p.state = CogitoCollectingContent
+			p.eatLeadingWhitespace = true
 
 			return events, true
 		}

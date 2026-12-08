@@ -33,6 +33,10 @@ type Qwen3CoderParser struct {
 	acc       strings.Builder
 	tools     []api.Tool
 	callIndex int
+	// eatLeadingWhitespace is set after a tool call closes so whitespace
+	// between the tool call and any following content is dropped even when
+	// it arrives in a later chunk.
+	eatLeadingWhitespace bool
 }
 
 func (p *Qwen3CoderParser) HasToolSupport() bool {
@@ -151,6 +155,15 @@ func eat(p *Qwen3CoderParser) ([]qwenEvent, bool) {
 
 	switch p.state {
 	case qwenParserState_LookingForToolStart:
+		if p.eatLeadingWhitespace {
+			trimmed := strings.TrimLeftFunc(p.acc.String(), unicode.IsSpace)
+			p.acc.Reset()
+			if trimmed == "" {
+				return events, false
+			}
+			p.acc.WriteString(trimmed)
+			p.eatLeadingWhitespace = false
+		}
 		if strings.Contains(p.acc.String(), toolOpenTag) {
 			// we found a full tool open tag, so we can emit the content before the
 			// tag, being sure to trim any trailing whitespace
@@ -207,6 +220,7 @@ func eat(p *Qwen3CoderParser) ([]qwenEvent, bool) {
 			p.acc.WriteString(after)
 			events = append(events, qwenEventRawToolCall{raw: before})
 			p.state = qwenParserState_LookingForToolStart
+			p.eatLeadingWhitespace = true
 			return events, true
 		} else {
 			// note that we don't need to check the overlap here because we only plan

@@ -339,7 +339,7 @@ func TestDeepSeekParser_Streaming(t *testing.T) {
 		{
 			name:            "streaming_with_split_tags",
 			chunks:          []string{"Content before ", "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>test", "<｜tool▁sep｜>{}", "<｜tool▁call▁end｜><｜tool▁calls▁end｜>", " after"},
-			expectedContent: "Content before  after",
+			expectedContent: "Content beforeafter",
 			expectedCalls: []api.ToolCall{
 				{
 					Function: api.ToolCallFunction{

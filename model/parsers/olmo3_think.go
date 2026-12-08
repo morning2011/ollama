@@ -24,6 +24,10 @@ const (
 type Olmo3ThinkParser struct {
 	state  olmo3ThinkParserState
 	buffer strings.Builder
+	// eatLeadingWhitespace is set when entering content mode right after
+	// the thinking section so whitespace following </think> is dropped even
+	// when it arrives in a later chunk.
+	eatLeadingWhitespace bool
 }
 
 func (p *Olmo3ThinkParser) HasToolSupport() bool {
@@ -136,6 +140,7 @@ func (p *Olmo3ThinkParser) eat() ([]olmo3Event, bool) {
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
 			p.state = olmo3CollectingContent
+			p.eatLeadingWhitespace = true
 
 			if len(thinking) > 0 {
 				events = append(events, olmo3EventThinkContent{content: thinking})
@@ -171,6 +176,16 @@ func (p *Olmo3ThinkParser) eat() ([]olmo3Event, bool) {
 		}
 
 	case olmo3CollectingContent:
+		if p.eatLeadingWhitespace {
+			trimmed := strings.TrimLeftFunc(bufStr, unicode.IsSpace)
+			p.buffer.Reset()
+			p.buffer.WriteString(trimmed)
+			if trimmed == "" {
+				return events, false
+			}
+			p.eatLeadingWhitespace = false
+			bufStr = trimmed
+		}
 		// Emit all content directly
 		p.buffer.Reset()
 		if len(bufStr) > 0 {

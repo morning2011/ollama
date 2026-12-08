@@ -42,6 +42,10 @@ type Gemma4Parser struct {
 	thinkingEnabled       bool // true when both model supports and user requested thinking
 	contentPrefill        bool // true when the prompt continues assistant content
 	needsChannelNameStrip bool // true when we just entered thinking and need to strip "thought\n"
+	// eatLeadingWhitespace is set when entering content mode right after a
+	// thinking section so whitespace following the close tag is dropped even
+	// when it arrives in a later chunk.
+	eatLeadingWhitespace bool
 }
 
 func (p *Gemma4Parser) HasToolSupport() bool {
@@ -193,6 +197,17 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 
 	switch p.state {
 	case Gemma4CollectingContent:
+		if p.eatLeadingWhitespace {
+			trimmed := strings.TrimLeftFunc(bufStr, unicode.IsSpace)
+			p.buffer.Reset()
+			p.buffer.WriteString(trimmed)
+			if trimmed == "" {
+				return events, false
+			}
+			p.eatLeadingWhitespace = false
+			bufStr = trimmed
+		}
+
 		// Check for thinking open tag
 		if idx := strings.Index(bufStr, gemma4ThinkingOpenTag); idx != -1 {
 			contentBefore := bufStr[:idx]
@@ -240,6 +255,19 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 				}
 				return events, false
 			}
+
+			// No tags found. Withhold trailing whitespace: a following tag
+			// would trim it, so it is ambiguous until more input arrives.
+			whitespaceLen := trailingWhitespaceLen(bufStr)
+			ambiguousStart := len(bufStr) - whitespaceLen
+			unambiguous := bufStr[:ambiguousStart]
+			ambiguous := bufStr[ambiguousStart:]
+			p.buffer.Reset()
+			p.buffer.WriteString(ambiguous)
+			if len(unambiguous) > 0 {
+				events = append(events, gemma4EventContent{content: unambiguous})
+			}
+			return events, false
 		}
 
 		// No tags found, emit all content
@@ -276,6 +304,7 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
 			p.state = Gemma4CollectingContent
+			p.eatLeadingWhitespace = true
 
 			if len(thinking) > 0 {
 				events = append(events, gemma4EventThinkingContent{content: thinking})

@@ -35,6 +35,10 @@ type DeepSeek3Parser struct {
 	buffer             strings.Builder
 	callIndex          int
 	hasThinkingSupport bool
+	// eatLeadingWhitespace is set when entering content mode right after a
+	// thinking or tool-calls section so whitespace following the closing tag
+	// is dropped even when it arrives in a later chunk.
+	eatLeadingWhitespace bool
 }
 
 func (p *DeepSeek3Parser) HasToolSupport() bool {
@@ -128,6 +132,13 @@ func (p *DeepSeek3Parser) Add(s string, done bool) (content string, thinking str
 		}
 	}
 
+	// On the final chunk, flush any withheld trailing content (partial tag
+	// that can never complete, or ambiguous trailing whitespace).
+	if done && p.state == DeepSeekCollectingContent {
+		contentSb.WriteString(p.buffer.String())
+		p.buffer.Reset()
+	}
+
 	for i := range toolCalls {
 		toolCalls[i].Function.Index = p.callIndex
 		p.callIndex++
@@ -171,6 +182,7 @@ func (p *DeepSeek3Parser) eat() ([]deepseekEvent, bool) {
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
 			p.state = DeepSeekCollectingContent
+			p.eatLeadingWhitespace = true
 
 			if len(thinking) > 0 {
 				events = append(events, deepseekEventThinkingContent{content: thinking})
@@ -204,6 +216,16 @@ func (p *DeepSeek3Parser) eat() ([]deepseekEvent, bool) {
 		}
 
 	case DeepSeekCollectingContent:
+		if p.eatLeadingWhitespace {
+			trimmed := strings.TrimLeftFunc(bufStr, unicode.IsSpace)
+			p.buffer.Reset()
+			p.buffer.WriteString(trimmed)
+			if trimmed == "" {
+				return events, false
+			}
+			p.eatLeadingWhitespace = false
+			bufStr = trimmed
+		}
 		switch {
 		case strings.Contains(bufStr, deepseekToolCallsBeginTag): // content[<｜tool▁calls▁begin｜>] -> tool calls
 			split := strings.SplitN(bufStr, deepseekToolCallsBeginTag, 2)
@@ -232,9 +254,32 @@ func (p *DeepSeek3Parser) eat() ([]deepseekEvent, bool) {
 			}
 			return events, true
 		default: // otherwise its content
+			// Withhold a trailing partial tag (plus any whitespace before it,
+			// which a completed tag would trim) so split tags are still
+			// recognized; emit everything unambiguous.
+			if overlapLen := max(overlap(bufStr, deepseekToolCallsBeginTag), overlap(bufStr, deepseekToolOutputBeginTag)); overlapLen > 0 {
+				beforePartialTag := bufStr[:len(bufStr)-overlapLen]
+				trailingLen := trailingWhitespaceLen(beforePartialTag)
+				ambiguousStart := len(beforePartialTag) - trailingLen
+
+				unambiguous := bufStr[:ambiguousStart]
+				ambiguous := bufStr[ambiguousStart:]
+				p.buffer.Reset()
+				p.buffer.WriteString(ambiguous)
+				if len(unambiguous) > 0 {
+					events = append(events, deepseekEventContent{content: unambiguous})
+				}
+				return events, false
+			}
+
+			whitespaceLen := trailingWhitespaceLen(bufStr)
+			ambiguousStart := len(bufStr) - whitespaceLen
+			unambiguous := bufStr[:ambiguousStart]
+			ambiguous := bufStr[ambiguousStart:]
 			p.buffer.Reset()
-			if len(bufStr) > 0 {
-				events = append(events, deepseekEventContent{content: bufStr})
+			p.buffer.WriteString(ambiguous)
+			if len(unambiguous) > 0 {
+				events = append(events, deepseekEventContent{content: unambiguous})
 			}
 			return events, false
 		}
@@ -267,6 +312,7 @@ func (p *DeepSeek3Parser) eat() ([]deepseekEvent, bool) {
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
 			p.state = DeepSeekCollectingContent
+			p.eatLeadingWhitespace = true
 
 			return events, true
 		}
