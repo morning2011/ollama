@@ -24,6 +24,13 @@ type Parser struct {
 	state  toolsState
 	buffer []byte
 	n      int
+
+	// Incremental call-frame scanner (see stream.go). buffer is append-only
+	// while state is toolsState_ToolCalling; scan.pos is the next byte to
+	// examine and lastFrameEnd is the offset immediately after the last
+	// fully processed frame.
+	scan         frameScan
+	lastFrameEnd int
 }
 
 func (p *Parser) GetBuffer() []byte {
@@ -86,20 +93,8 @@ func (p *Parser) Add(s string) (calls []api.ToolCall, content string) {
 		p.state = toolsState_ToolCalling
 	}
 
-	for {
-		call := p.parseToolCall()
-		if call == nil {
-			break
-		}
-
-		calls = append(calls, *call)
-	}
-
-	if p.done() {
-		p.state = toolsState_Done
-		content = string(p.buffer)
-		p.buffer = []byte{}
-	}
+	calls, callContent := p.drain()
+	content += callContent
 
 	return calls, content
 }
@@ -121,42 +116,6 @@ func (p *Parser) findTag() (int, bool) {
 		}
 	}
 	return -1, false
-}
-
-// parseToolCall finds the next complete tool call in the buffer
-// incrementing n and advancing the buffer.
-func (p *Parser) parseToolCall() *api.ToolCall {
-	tool, end := findTool(p.tools, p.buffer)
-	if tool == nil {
-		return nil
-	}
-
-	var argsMap map[string]any
-	if found, i := findArguments(tool, p.buffer); found == nil {
-		return nil
-	} else {
-		argsMap = found
-		if i > end {
-			end = i
-		}
-	}
-
-	args := api.NewToolCallFunctionArguments()
-	for k, v := range argsMap {
-		args.Set(k, v)
-	}
-
-	tc := &api.ToolCall{
-		Function: api.ToolCallFunction{
-			Name:      tool.Function.Name,
-			Arguments: args,
-			Index:     p.n,
-		},
-	}
-
-	p.n++
-	p.buffer = p.buffer[end:]
-	return tc
 }
 
 // findTool finds the first tool name in the list that matches the
@@ -190,38 +149,7 @@ func findTool(tools []api.Tool, buf []byte) (*api.Tool, int) {
 		}
 	}
 
-	// find first occurrence of the longest tool name
-	var found *api.Tool
-	start := -1
-	end := -1
-
-	for i := range tools {
-		name := []byte(tools[i].Function.Name)
-		pos := bytes.Index(buf, name)
-		if pos == -1 {
-			continue
-		}
-
-		// Skip if we have a better match already
-		if start != -1 {
-			if pos > start {
-				continue
-			}
-			if pos == start && len(name) <= len(found.Function.Name) {
-				continue
-			}
-		}
-
-		found = &tools[i]
-		start = pos
-		end = pos + len(name)
-	}
-
-	if found != nil {
-		return found, end
-	}
-
-	return nil, 0
+	return selectTool(tools, buf)
 }
 
 // findArguments returns the first object that appears to be
