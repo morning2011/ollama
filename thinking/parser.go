@@ -73,6 +73,29 @@ func (s *Parser) AddContent(content string) (string, string) {
 	return thinkingSb.String(), remainingSb.String()
 }
 
+// Flush returns whatever the parser still holds back once the stream has
+// ended. A suffix buffered as the possible start of a tag can no longer
+// become one, so it belongs to the channel the parser is currently in.
+func (s *Parser) Flush() (thinking string, content string) {
+	acc := s.acc.String()
+	s.acc.Reset()
+	switch s.state {
+	case thinkingState_LookingForOpening:
+		// Nothing but whitespace or a partial opening tag was held back.
+		// Neither is thinking, and the partial tag cannot be a tag now.
+		return "", strings.TrimLeftFunc(acc, unicode.IsSpace)
+	case thinkingState_Thinking:
+		return acc, ""
+	case thinkingState_ThinkingStartedEatingWhitespace, thinkingState_ThinkingDoneEatingWhitespace:
+		// Whitespace next to a tag is eaten by design.
+		return "", ""
+	case thinkingState_ThinkingDone:
+		return "", acc
+	default:
+		return "", acc
+	}
+}
+
 // the additional bool return is true iff we should continue eating
 func eat(s *Parser) (string, string, bool) {
 	switch s.state {

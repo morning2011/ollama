@@ -122,28 +122,27 @@ func (p *MinistralParser) eat() ([]ministralEvent, bool) {
 	case ministralCollectingContent:
 		bufStr := p.buffer.String()
 
-		// Check for [TOOL_CALLS] tag
-		if strings.Contains(bufStr, ministralToolCallsTag) {
-			split := strings.SplitN(bufStr, ministralToolCallsTag, 2)
-			before := strings.TrimRightFunc(split[0], unicode.IsSpace)
+		// Transition on whichever opener appears first: checking one tag
+		// unconditionally would mis-order a stream that carries both.
+		toolIdx := strings.Index(bufStr, ministralToolCallsTag)
+		thinkIdx := strings.Index(bufStr, ministralThinkTag)
+		switch {
+		case toolIdx >= 0 && (thinkIdx < 0 || toolIdx < thinkIdx):
+			before := strings.TrimRightFunc(bufStr[:toolIdx], unicode.IsSpace)
 			if len(before) > 0 {
 				events = append(events, ministralEventContent{content: before})
 			}
-			after := split[1]
+			after := bufStr[toolIdx+len(ministralToolCallsTag):]
 			p.buffer.Reset()
 			p.buffer.WriteString(after)
 			p.state = ministralCollectingToolName
 			return events, true
-		}
-
-		// Check for [THINK] tag
-		if strings.Contains(bufStr, ministralThinkTag) {
-			split := strings.SplitN(bufStr, ministralThinkTag, 2)
-			before := strings.TrimRightFunc(split[0], unicode.IsSpace)
+		case thinkIdx >= 0:
+			before := strings.TrimRightFunc(bufStr[:thinkIdx], unicode.IsSpace)
 			if len(before) > 0 {
 				events = append(events, ministralEventContent{content: before})
 			}
-			after := split[1]
+			after := bufStr[thinkIdx+len(ministralThinkTag):]
 			p.buffer.Reset()
 			p.buffer.WriteString(after)
 			p.state = ministralCollectingThinkingContent
@@ -309,6 +308,27 @@ func (p *MinistralParser) Add(s string, done bool) (content string, thinking str
 	for i := range toolCalls {
 		toolCalls[i].Function.Index = p.callIndex
 		p.callIndex++
+	}
+
+	if done {
+		// Release characters held back as a possible boundary tag. An
+		// incomplete tool call is protocol, not answer text, so it is not
+		// replayed into content.
+		switch p.state {
+		case ministralCollectingContent:
+			if buf := trimPartialTagSuffix(p.buffer.String(), ministralToolCallsTag, ministralThinkTag); buf != "" {
+				contentBuilder.WriteString(buf)
+			}
+			p.buffer.Reset()
+		case ministralCollectingThinkingContent:
+			if buf := trimPartialTagSuffix(p.buffer.String(), ministralThinkEndTag); buf != "" {
+				thinkingBuilder.WriteString(buf)
+			}
+			p.buffer.Reset()
+		case ministralCollectingToolName, ministralCollectingToolArgs:
+			// Incomplete tool protocol is not answer text.
+			p.buffer.Reset()
+		}
 	}
 
 	return contentBuilder.String(), thinkingBuilder.String(), toolCalls, nil

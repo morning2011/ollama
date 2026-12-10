@@ -109,7 +109,38 @@ func (p *Parser) Add(s string, done bool) (content string, thinking string, call
 		}
 	}
 
+	if done {
+		// Release characters held back as a possible boundary tag so the tail
+		// of the response is not lost when the stream ends inside one.
+		switch p.state {
+		case parserState_CollectingThinking:
+			if buf := trimPartialTag(p.buffer.String(), thinkingCloseTag); buf != "" {
+				thinkingSb.WriteString(buf)
+			}
+			p.buffer.Reset()
+		case parserState_CollectingContent:
+			if buf := trimPartialTag(p.buffer.String(), toolOpenTag); buf != "" {
+				contentSb.WriteString(buf)
+			}
+			p.buffer.Reset()
+		case parserState_ThinkingDoneEatingWhitespace, parserState_ToolStartedEatingWhitespace, parserState_CollectingToolContent:
+			p.buffer.Reset()
+		}
+	}
+
 	return contentSb.String(), thinkingSb.String(), toolCalls, nil
+}
+
+// trimPartialTag removes the longest suffix of s that is a proper prefix of tag.
+func trimPartialTag(s, tag string) string {
+	keep := 0
+	for i := min(len(tag)-1, len(s)); i > 0; i-- {
+		if strings.HasSuffix(s, tag[:i]) {
+			keep = i
+			break
+		}
+	}
+	return s[:len(s)-keep]
 }
 
 func (p *Parser) parseEvents() []parserEvent {

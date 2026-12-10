@@ -74,16 +74,6 @@ func (olmo3ParserEventToolCalls) isOlmo3ParserEvent() {}
 func (p *Olmo3Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	p.buffer.WriteString(s)
 
-	if done {
-		// Drain any remaining content
-		bufStr := p.buffer.String()
-		p.buffer.Reset()
-		if p.state == olmo3StateContent && len(bufStr) > 0 {
-			return bufStr, "", nil, nil
-		}
-		return "", "", nil, nil
-	}
-
 	events := p.parseEvents()
 
 	var contentSb strings.Builder
@@ -94,6 +84,34 @@ func (p *Olmo3Parser) Add(s string, done bool) (content string, thinking string,
 			contentSb.WriteString(event.content)
 		case olmo3ParserEventToolCalls:
 			allCalls = append(allCalls, event.calls...)
+		}
+	}
+
+	if done {
+		// Commit whatever the parser still held back and parse a tool call whose
+		// closing tag never arrived instead of replaying it as answer text.
+		switch p.state {
+		case olmo3StateContent:
+			if buf := p.buffer.String(); buf != "" {
+				contentSb.WriteString(buf)
+			}
+			p.buffer.Reset()
+		case olmo3StateToolCalls:
+			raw := p.buffer.String()
+			p.buffer.Reset()
+			p.state = olmo3StateContent
+			parsed, parseErr := parseOlmo3FunctionCalls(raw)
+			if parseErr == nil && len(parsed) > 0 {
+				allCalls = append(allCalls, parsed...)
+			} else if raw != "" {
+				contentSb.WriteString(olmo3FuncCallsOpenTag + raw)
+			}
+		case olmo3StateToolCallsDone:
+			if buf := p.buffer.String(); buf != "" {
+				contentSb.WriteString(buf)
+			}
+			p.buffer.Reset()
+			p.state = olmo3StateContent
 		}
 	}
 

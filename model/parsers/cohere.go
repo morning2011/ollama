@@ -129,6 +129,10 @@ func (p *CohereParser) eat(done bool) (content string, thinking string, calls []
 			p.state = cohereAwaitingBlock
 			return "", thinking, nil, true
 		}
+		if done {
+			p.buffer.Reset()
+			return "", trimPartialTagSuffix(buf, cohereEndThinking), nil, false
+		}
 		// Emit all but a possible partial tag / trailing whitespace.
 		keep := overlap(buf, cohereEndThinking)
 		emitEnd := len(buf) - keep
@@ -140,18 +144,22 @@ func (p *CohereParser) eat(done bool) (content string, thinking string, calls []
 		return "", thinking, nil, false
 
 	case cohereAwaitingBlock:
-		// Between blocks: look for the next text or action opener, skipping
-		// whitespace and the end-of-turn token.
-		for _, open := range []string{cohereStartText, cohereStartResponse} {
-			if idx := strings.Index(buf, open); idx != -1 {
-				p.resetBuffer(buf[idx+len(open):])
-				p.state = cohereCollectingContent
-				return "", "", nil, true
+		// Between blocks: the earliest text or action opener starts the next
+		// block; a literal end-of-turn token is only skipped while leading.
+		var earliest string
+		earliestIdx := -1
+		for _, open := range []string{cohereStartText, cohereStartResponse, cohereStartAction} {
+			if idx := strings.Index(buf, open); idx != -1 && (earliestIdx < 0 || idx < earliestIdx) {
+				earliest, earliestIdx = open, idx
 			}
 		}
-		if idx := strings.Index(buf, cohereStartAction); idx != -1 {
-			p.resetBuffer(buf[idx+len(cohereStartAction):])
-			p.state = cohereCollectingAction
+		if earliestIdx >= 0 {
+			p.resetBuffer(buf[earliestIdx+len(earliest):])
+			if earliest == cohereStartAction {
+				p.state = cohereCollectingAction
+			} else {
+				p.state = cohereCollectingContent
+			}
 			return "", "", nil, true
 		}
 		trimmed := strings.TrimLeftFunc(buf, unicode.IsSpace)

@@ -178,6 +178,20 @@ func overlap(s, delim string) int {
 	return 0
 }
 
+// trimPartialTagSuffix removes a suffix of s that is a prefix of one of the
+// given tags. Parsers withhold such a suffix while the stream is live because
+// it may become a boundary tag; at end of stream it never can, so the
+// characters before it are content. Returning only the tag prefix (and not
+// any preceding whitespace) keeps the buffered text intact when it turns out
+// to be ordinary content.
+func trimPartialTagSuffix(s string, tags ...string) string {
+	keep := 0
+	for _, tag := range tags {
+		keep = max(keep, overlap(s, tag))
+	}
+	return s[:len(s)-keep]
+}
+
 // trailingWhitespaceLen returns the length in bytes of trailing whitespace in s
 func trailingWhitespaceLen(s string) int {
 	remaining := s

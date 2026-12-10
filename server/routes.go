@@ -804,6 +804,12 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				}
 			} else if thinkTagParser != nil {
 				thinking, content := thinkTagParser.AddContent(cr.Content)
+				if cr.Done {
+					// Release the tail the parser held back for a possible tag.
+					flushThinking, flushContent := thinkTagParser.Flush()
+					thinking += flushThinking
+					content += flushContent
+				}
 				res.Thinking = thinking
 				res.Response = content
 			}
@@ -3475,6 +3481,12 @@ func (s *Server) ChatHandler(c *gin.Context) {
 
 			if thinkTagParser != nil {
 				thinkingContent, remainingContent := thinkTagParser.AddContent(res.Message.Content)
+				if r.Done {
+					// Release the tail the parser held back for a possible tag.
+					flushThinking, flushContent := thinkTagParser.Flush()
+					thinkingContent += flushThinking
+					remainingContent += flushContent
+				}
 				if thinkingContent == "" && remainingContent == "" && !r.Done {
 					// need to accumulate more to decide what to send
 					return

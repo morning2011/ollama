@@ -137,6 +137,34 @@ func (p *GLM46Parser) Add(s string, done bool) (content string, thinking string,
 		}
 	}
 
+	if done {
+		switch p.state {
+		case glm46ParserState_LookingForThinkingOpen:
+			// The stream ended on a partial <think> opener; it can never
+			// complete, so the characters are answer content.
+			if buf := strings.TrimLeftFunc(p.buffer.String(), unicode.IsSpace); buf != "" {
+				contentSb.WriteString(buf)
+			}
+			p.buffer.Reset()
+		case glm46ParserState_CollectingThinking:
+			if buf := trimPartialTagSuffix(p.buffer.String(), glm46ThinkingCloseTag); buf != "" {
+				thinkingSb.WriteString(buf)
+			}
+			p.buffer.Reset()
+		case glm46ParserState_CollectingContent:
+			if buf := trimPartialTagSuffix(p.buffer.String(), glm46ToolOpenTag); buf != "" {
+				contentSb.WriteString(buf)
+			}
+			p.buffer.Reset()
+		case glm46ParserState_ThinkingDoneEatingWhitespace,
+			glm46ParserState_ToolStartedEatingWhitespace,
+			glm46ParserState_CollectingToolContent:
+			// Whitespace-only remains and unfinished tool calls are protocol,
+			// not answer text; finalizeToolCall above already handled tools.
+			p.buffer.Reset()
+		}
+	}
+
 	return contentSb.String(), thinkingSb.String(), toolCalls, nil
 }
 

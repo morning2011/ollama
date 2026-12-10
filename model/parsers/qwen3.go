@@ -134,6 +134,39 @@ func (p *Qwen3Parser) Add(s string, done bool) (content string, thinking string,
 		}
 	}
 
+	if done {
+		// The stream ended while we still held characters that could have been
+		// part of a boundary tag or a tool call. Commit them now so the tail of
+		// the answer is not lost and any complete tool call is still parsed.
+		switch p.state {
+		case qwen3ParserStateCollectingThinking:
+			if buf := trimPartialTagSuffix(p.buffer.String(), qwen3ThinkingCloseTag, qwen3ToolOpenTag); buf != "" {
+				thinkingSb.WriteString(buf)
+			}
+			p.buffer.Reset()
+		case qwen3ParserStateCollectingContent:
+			if buf := trimPartialTagSuffix(p.buffer.String(), qwen3ToolOpenTag); buf != "" {
+				contentSb.WriteString(buf)
+			}
+			p.buffer.Reset()
+		case qwen3ParserStateCollectingToolContent:
+			raw := p.buffer.String()
+			p.buffer.Reset()
+			toolCall, err := parseQwen3ToolCall(qwen3EventRawToolCall{raw: raw}, p.tools)
+			if err != nil {
+				// An unfinished tool call is not answer text; drop it rather
+				// than leaking the raw call body.
+				break
+			}
+			toolCall.Function.Index = p.callIndex
+			p.callIndex++
+			calls = append(calls, toolCall)
+		case qwen3ParserStateToolStartedEatingWhitespace, qwen3ParserStateThinkingStartedEatingWhitespace, qwen3ParserStateThinkingDoneEatingWhitespace:
+			p.buffer.Reset()
+		}
+		p.state = qwen3ParserStateCollectingContent
+	}
+
 	return contentSb.String(), thinkingSb.String(), calls, nil
 }
 

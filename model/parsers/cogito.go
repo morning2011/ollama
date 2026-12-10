@@ -143,6 +143,24 @@ func (p *CogitoParser) Add(s string, done bool) (content string, thinking string
 		p.callIndex++
 	}
 
+	if done {
+		// Release characters held back as a possible boundary tag. Tool call
+		// protocol blocks are never replayed into content: an incomplete call
+		// cannot be safely turned into a call or answer text.
+		switch p.state {
+		case CogitoCollectingThinking:
+			if buf := trimPartialTagSuffix(p.buffer.String(), cogitoThinkingCloseTag); buf != "" {
+				thinkingSb.WriteString(buf)
+			}
+			p.buffer.Reset()
+		case CogitoCollectingContent:
+			if buf := trimPartialTagSuffix(p.buffer.String(), cogitoToolCallsBeginTag, cogitoToolOutputsBeginTag); buf != "" {
+				contentSb.WriteString(buf)
+			}
+			p.buffer.Reset()
+		}
+	}
+
 	return contentSb.String(), thinkingSb.String(), toolCalls, nil
 }
 

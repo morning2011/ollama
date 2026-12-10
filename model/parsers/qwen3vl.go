@@ -112,6 +112,36 @@ func (p *Qwen3VLParser) Add(s string, done bool) (content string, thinking strin
 		p.callIndex++
 	}
 
+	if done {
+		// Commit anything still held back for a possible boundary tag so the
+		// stream ends with exactly the bytes the model produced.
+		switch p.state {
+		case CollectingThinkingContent:
+			if buf := trimPartialTagSuffix(p.buffer.String(), thinkingCloseTag, toolOpenTag); buf != "" {
+				thinkingSb.WriteString(buf)
+			}
+			p.buffer.Reset()
+		case CollectingContent:
+			if buf := trimPartialTagSuffix(p.buffer.String(), toolOpenTag); buf != "" {
+				contentSb.WriteString(buf)
+			}
+			p.buffer.Reset()
+		case ThinkingDoneEatingWhitespace, ToolCallDoneEatingWhitespace:
+			p.buffer.Reset()
+		case CollectingToolContent:
+			raw := p.buffer.String()
+			p.buffer.Reset()
+			toolCall, parseErr := parseJSONToolCall(qwenEventRawToolCall{raw: raw}, p.tools)
+			if parseErr != nil {
+				break
+			}
+			toolCall.Function.Index = p.callIndex
+			p.callIndex++
+			calls = append(calls, toolCall)
+		}
+		p.state = CollectingContent
+	}
+
 	return contentSb.String(), thinkingSb.String(), calls, nil
 }
 

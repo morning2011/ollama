@@ -109,6 +109,31 @@ func (s *HarmonyParser) AddContent(content string) []HarmonyEvent {
 	return events
 }
 
+// Finish flushes whatever the parser still holds back when the stream has
+// ended. Until the stream ends, a suffix that could be the start of a
+// boundary tag is buffered so it is not emitted early; at the end it can
+// never complete, so it belongs to the current channel's content.
+func (s *HarmonyParser) Finish() []HarmonyEvent {
+	acc := s.acc.String()
+	if acc == "" {
+		return nil
+	}
+	s.acc.Reset()
+	switch s.state {
+	case harmonyParserState_ParsingContent:
+		s.state = harmonyParserState_LookingForMessageStart
+		acc = acc[:len(acc)-overlap(acc, s.MessageEndTag)]
+		if acc == "" {
+			return []HarmonyEvent{HarmonyEventMessageEnd{}}
+		}
+		return []HarmonyEvent{HarmonyEventContentEmitted{Content: acc}, HarmonyEventMessageEnd{}}
+	default:
+		// Looking for the message start or inside a header: the remaining
+		// text is incomplete protocol scaffolding, not response content.
+		return nil
+	}
+}
+
 // the additional bool return is true iff we should continue eating
 func eat(s *HarmonyParser) ([]HarmonyEvent, bool) {
 	switch s.state {
@@ -289,11 +314,20 @@ func NewHarmonyMessageHandler() *HarmonyMessageHandler {
 // AddContent processes the content and returns the content, thinking, and tool content.
 // content and thinking are already fully parsed, but tool content still needs to be passed to the tool parser
 func (h *HarmonyMessageHandler) AddContent(content string, toolParser *HarmonyToolCallAccumulator) (string, string, string) {
+	return h.addContent(content, false, toolParser)
+}
+
+// addContent parses the content, and on the final call also flushes any
+// character the parser held back while waiting for a boundary tag to complete.
+func (h *HarmonyMessageHandler) addContent(content string, done bool, toolParser *HarmonyToolCallAccumulator) (string, string, string) {
 	contentSb := strings.Builder{}
 	thinkingSb := strings.Builder{}
 	toolContentSb := strings.Builder{}
 
 	events := h.HarmonyParser.AddContent(content)
+	if done {
+		events = append(events, h.HarmonyParser.Finish()...)
+	}
 	for _, event := range events {
 		switch event := event.(type) {
 		case HarmonyEventHeaderComplete:
@@ -436,7 +470,7 @@ func (h *HarmonyMessageHandler) Init(tools []api.Tool, lastMessage *api.Message,
 
 // Add implements the Parser interface - processes streamed content and extracts content, thinking, and tool calls
 func (h *HarmonyMessageHandler) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
-	content, thinking, toolContent := h.AddContent(s, h.toolAccumulator)
+	content, thinking, toolContent := h.addContent(s, done, h.toolAccumulator)
 	if toolContent != "" {
 		h.toolAccumulator.Add(toolContent)
 	}

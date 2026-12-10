@@ -113,7 +113,7 @@ func (p *Qwen35Parser) Add(s string, done bool) (content string, thinking string
 	for _, event := range events {
 		switch event := event.(type) {
 		case qwen35EventContent:
-			parsedContent, _, parsedCalls, err := p.toolParser.Add(event.content, done)
+			parsedContent, _, parsedCalls, err := p.toolParser.Add(event.content, false)
 			if err != nil {
 				slog.Warn("qwen3.5 tool call parsing failed", "error", err)
 				return "", "", nil, err
@@ -122,6 +122,45 @@ func (p *Qwen35Parser) Add(s string, done bool) (content string, thinking string
 			calls = append(calls, parsedCalls...)
 		case qwen35EventThinkingContent:
 			thinkingSb.WriteString(event.content)
+		}
+	}
+
+	if done {
+		// The stream ended while characters were still held back as a possible
+		// boundary tag. Deliver them in the right channel and, for tool content,
+		// finalize any complete tool call instead of leaking it as content.
+		switch p.state {
+		case qwen35ParserStateCollectingThinking:
+			buf := p.buffer.String()
+			if p.trimLeadingThinkingSpace {
+				buf = strings.TrimLeftFunc(buf, unicode.IsSpace)
+			}
+			buf = trimPartialTagSuffix(buf, qwen35ThinkingCloseTag, qwen35ToolCallOpenTag)
+			p.buffer.Reset()
+			if len(buf) > 0 {
+				thinkingSb.WriteString(buf)
+			}
+		case qwen35ParserStateCollectingContent:
+			if buf := trimPartialTagSuffix(p.buffer.String(), toolOpenTag); buf != "" {
+				parsedContent, _, parsedCalls, err := p.toolParser.Add(buf, true)
+				if err != nil {
+					slog.Warn("qwen3.5 tool call parsing failed", "error", err)
+					return "", "", nil, err
+				}
+				contentSb.WriteString(parsedContent)
+				calls = append(calls, parsedCalls...)
+			}
+		case qwen35ParserStateThinkingDoneEatingWhitespace:
+			p.buffer.Reset()
+		}
+		if p.state != qwen35ParserStateCollectingThinking {
+			parsedContent, _, parsedCalls, err := p.toolParser.Add("", true)
+			if err != nil {
+				slog.Warn("qwen3.5 tool call parsing failed", "error", err)
+				return "", "", nil, err
+			}
+			contentSb.WriteString(parsedContent)
+			calls = append(calls, parsedCalls...)
 		}
 	}
 
@@ -211,7 +250,20 @@ func (p *Qwen35Parser) eat() ([]qwen35Event, bool) {
 			p.trimLeadingThinkingSpace = false
 		}
 
-		if strings.Contains(acc, qwen35ThinkingCloseTag) {
+		closeIdx := strings.Index(acc, qwen35ThinkingCloseTag)
+		toolIdx := strings.Index(acc, qwen35ToolCallOpenTag)
+
+		// qwen3.5:9b model forgets sometimes to use </think> tag before the
+		// <tool_call> block starts. A tool call that begins before the close
+		// tag ends the think block, even when the close tag appears later.
+		if toolIdx != -1 && (closeIdx == -1 || toolIdx < closeIdx) {
+			thinking, tooling := p.splitAtTag(qwen35ToolCallOpenTag, true)
+			p.buffer.Reset()
+			p.buffer.WriteString(thinking + qwen35ThinkingCloseTag + qwen35ToolCallOpenTag + tooling)
+			return events, true
+		}
+
+		if closeIdx != -1 {
 			thinking, remaining := p.splitAtTag(qwen35ThinkingCloseTag, true)
 			if len(thinking) > 0 {
 				events = append(events, qwen35EventThinkingContent{content: thinking})
@@ -235,14 +287,6 @@ func (p *Qwen35Parser) eat() ([]qwen35Event, bool) {
 				events = append(events, qwen35EventThinkingContent{content: unambiguous})
 			}
 			return events, false
-		} else if strings.Contains(acc, qwen35ToolCallOpenTag) {
-			// qwen3.5:9b model forgets sometimes to use </think> tag before the <tool_call> block starts
-			// this condition ends the Think block and continues with the <tool_call> when the tag
-			// is found
-			thinking, tooling := p.splitAtTag(qwen35ToolCallOpenTag, true)
-			p.buffer.Reset()
-			p.buffer.WriteString(thinking + qwen35ThinkingCloseTag + qwen35ToolCallOpenTag + tooling)
-			return events, true
 		}
 
 		whitespaceLen := trailingWhitespaceLen(acc)

@@ -285,3 +285,30 @@ func TestThinkingStreaming(t *testing.T) {
 		}
 	}
 }
+
+// Flush releases the tail a live stream held back for a possible tag.
+func TestThinkingFlush(t *testing.T) {
+	for _, tt := range []struct {
+		desc, in, wantThinking, wantContent string
+	}{
+		{"thinking tail", "<think>abc", "abc", ""},
+		{"partial closing tag", "<think>abc</thi", "abc</thi", ""},
+		{"partial opening tag", "  <th", "", "<th"},
+		{"content tail", "abc", "", "abc"},
+		{"whitespace after thinking", "<think>abc</think>  ", "abc", ""},
+	} {
+		t.Run(tt.desc, func(t *testing.T) {
+			parser := Parser{OpeningTag: "<think>", ClosingTag: "</think>"}
+			streamedThinking, streamedContent := parser.AddContent(tt.in)
+			thinking, content := parser.Flush()
+			thinking = streamedThinking + thinking
+			content = streamedContent + content
+			if thinking != tt.wantThinking || content != tt.wantContent {
+				t.Errorf("Flush() = (%q,%q), want (%q,%q)", thinking, content, tt.wantThinking, tt.wantContent)
+			}
+			if againThinking, againContent := parser.Flush(); againThinking != "" || againContent != "" {
+				t.Errorf("second Flush() = (%q,%q), want empty", againThinking, againContent)
+			}
+		})
+	}
+}

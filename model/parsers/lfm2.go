@@ -151,6 +151,30 @@ func (p *LFM2Parser) Add(s string, done bool) (content string, thinking string, 
 		}
 	}
 
+	// Commit characters held back as a possible boundary tag and, in a tool
+	// block, the call body when the stream ends before its wrapper arrives.
+	if done {
+		switch p.state {
+		case LFM2CollectingThinking:
+			if buf := trimPartialTagSuffix(p.buffer.String(), lfm2ThinkingCloseTag); buf != "" {
+				thinkingSb.WriteString(buf)
+			}
+			p.buffer.Reset()
+		case LFM2CollectingContent:
+			if buf := trimPartialTagSuffix(p.buffer.String(), lfm2ToolCallStartTag); buf != "" {
+				contentSb.WriteString(buf)
+			}
+			p.buffer.Reset()
+		case LFM2CollectingToolCalls:
+			if buf := p.buffer.String(); buf != "" {
+				if parsed, parseErr := p.parseToolCallsContent(buf); parseErr == nil && p.toolCallsAllowed(parsed) {
+					toolCalls = append(toolCalls, parsed...)
+				}
+				p.buffer.Reset()
+			}
+		}
+	}
+
 	// Fallback for models that emit bare tool calls without <|tool_call_*|> wrappers.
 	if done && len(toolCalls) == 0 && p.hasTools {
 		candidate := strings.TrimSpace(contentSb.String())

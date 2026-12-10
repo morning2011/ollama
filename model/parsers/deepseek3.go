@@ -133,6 +133,24 @@ func (p *DeepSeek3Parser) Add(s string, done bool) (content string, thinking str
 		p.callIndex++
 	}
 
+	if done {
+		// Release characters held back as a possible boundary tag. Tool call
+		// protocol blocks are never replayed into content: an incomplete call
+		// cannot be safely turned into a call or answer text.
+		switch p.state {
+		case DeepSeekCollectingThinking:
+			if buf := trimPartialTagSuffix(p.buffer.String(), deepseekThinkingCloseTag); buf != "" {
+				thinkingSb.WriteString(buf)
+			}
+			p.buffer.Reset()
+		case DeepSeekCollectingContent:
+			if buf := trimPartialTagSuffix(p.buffer.String(), deepseekToolCallsBeginTag, deepseekToolOutputBeginTag); buf != "" {
+				contentSb.WriteString(buf)
+			}
+			p.buffer.Reset()
+		}
+	}
+
 	return contentSb.String(), thinkingSb.String(), toolCalls, nil
 }
 

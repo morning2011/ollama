@@ -81,6 +81,25 @@ func (p *FunctionGemmaParser) Add(s string, done bool) (content string, thinking
 		p.callIndex++
 	}
 
+	if done {
+		// Commit held-back bytes and finalize a tool call whose closing tag
+		// never arrived, so the last chunk is not replayed as answer text.
+		switch p.state {
+		case FunctionGemmaCollectingContent:
+			if buf := trimPartialTagSuffix(p.buffer.String(), functionGemmaFunctionCallOpen); buf != "" {
+				contentSb.WriteString(buf)
+			}
+			p.buffer.Reset()
+		case FunctionGemmaCollectingToolCalls:
+			raw := p.buffer.String()
+			p.buffer.Reset()
+			p.state = FunctionGemmaCollectingContent
+			if tc, parseErr := p.parseToolCall(raw); parseErr == nil && tc.Function.Name != "" {
+				toolCalls = append(toolCalls, tc)
+			}
+		}
+	}
+
 	return contentSb.String(), "", toolCalls, nil
 }
 

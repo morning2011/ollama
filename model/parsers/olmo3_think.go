@@ -96,6 +96,21 @@ func (p *Olmo3ThinkParser) Add(s string, done bool) (content string, thinking st
 		}
 	}
 
+	if done {
+		switch p.state {
+		case olmo3CollectingThink:
+			if buf := trimPartialTagSuffix(p.buffer.String(), olmo3ThinkCloseTag); buf != "" {
+				thinkingSb.WriteString(buf)
+			}
+			p.buffer.Reset()
+		case olmo3CollectingContent:
+			if buf := p.buffer.String(); buf != "" {
+				contentSb.WriteString(buf)
+			}
+			p.buffer.Reset()
+		}
+	}
+
 	return contentSb.String(), thinkingSb.String(), nil, nil
 }
 
