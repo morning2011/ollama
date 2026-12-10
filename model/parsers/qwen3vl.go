@@ -26,10 +26,12 @@ const (
 
 type Qwen3VLParser struct {
 	state              qwenParserState
-	buffer             strings.Builder
+	buffer             streamBuffer
 	tools              []api.Tool
 	callIndex          int
 	hasThinkingSupport bool
+	// scratch is reused across Add calls to avoid per-chunk event allocations.
+	scratch []qwenEvent
 }
 
 func (p *Qwen3VLParser) HasToolSupport() bool {
@@ -73,6 +75,8 @@ func (p *Qwen3VLParser) setInitialState(lastMessage *api.Message) {
 func (p *Qwen3VLParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.tools = tools
 	p.callIndex = 0
+	p.buffer.reset()
+	p.scratch = p.scratch[:0]
 	p.setInitialState(lastMessage)
 	return tools
 }
@@ -84,7 +88,7 @@ type qwenEventThinkingContent struct {
 func (qwenEventThinkingContent) isQwenEvent() {}
 
 func (p *Qwen3VLParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
-	p.buffer.WriteString(s)
+	p.buffer.write(s)
 	events := p.parseEvents()
 
 	var contentSb strings.Builder
@@ -101,7 +105,7 @@ func (p *Qwen3VLParser) Add(s string, done bool) (content string, thinking strin
 		case qwenEventThinkingContent:
 			thinkingSb.WriteString(event.content)
 		case qwenEventContent:
-			// TODO(drifkin): if the same turn contains multiple interleaved content
+			// TODO(drifkin): if the same turn contains interleaved content
 			// events, we naively append them together here.
 			contentSb.WriteString(event.content)
 		}
@@ -116,7 +120,7 @@ func (p *Qwen3VLParser) Add(s string, done bool) (content string, thinking strin
 }
 
 func (p *Qwen3VLParser) parseEvents() []qwenEvent {
-	var all []qwenEvent
+	all := p.scratch[:0]
 
 	keepLooping := true
 	for keepLooping {
@@ -127,22 +131,36 @@ func (p *Qwen3VLParser) parseEvents() []qwenEvent {
 		}
 	}
 
+	p.scratch = all
+
 	if len(all) > 0 {
-		slog.Log(context.TODO(), logutil.LevelTrace, "qwen events parsed", "events", all, "state", p.state, "buffer", p.buffer.String())
+		slog.Log(context.TODO(), logutil.LevelTrace, "qwen events parsed", "events", all, "state", p.state, "buffer", string(p.buffer.pending()))
 	}
 
 	return all
 }
 
 func (p *Qwen3VLParser) eatLeadingWhitespaceAndTransitionTo(nextState qwenParserState) ([]qwenEvent, bool) {
-	trimmed := strings.TrimLeftFunc(p.buffer.String(), unicode.IsSpace)
-	p.buffer.Reset()
-	if trimmed == "" {
+	if p.buffer.len() == 0 {
+		return nil, false
+	}
+	if p.buffer.trimLeftWhitespace(); p.buffer.len() == 0 {
 		return nil, false
 	}
 	p.state = nextState
-	p.buffer.WriteString(trimmed)
 	return nil, true
+}
+
+// splitAtTag assumes tag is present and emits the bytes before it (trimmed
+// per trimAfter), discarding the tag itself.
+func (p *Qwen3VLParser) splitAtTag(tag string, trimAfter bool) (string, string) {
+	idx := p.buffer.index(tag)
+	before := p.buffer.flush(idx)
+	p.buffer.discard(len(tag))
+	if trimAfter {
+		p.buffer.trimLeftWhitespace()
+	}
+	return strings.TrimRightFunc(before, unicode.IsSpace), string(p.buffer.pending())
 }
 
 func (p *Qwen3VLParser) eat() ([]qwenEvent, bool) {
@@ -150,66 +168,48 @@ func (p *Qwen3VLParser) eat() ([]qwenEvent, bool) {
 
 	switch p.state {
 	case CollectingContent:
-		if strings.Contains(p.buffer.String(), toolOpenTag) {
-			// events = emitContentBeforeTag(p, events, toolOpenTag)
-			before, _ := splitAtTag(&p.buffer, toolOpenTag, false)
+		if idx := p.buffer.index(toolOpenTag); idx != -1 {
+			before, _ := p.splitAtTag(toolOpenTag, false)
 			if len(before) > 0 {
 				events = append(events, qwenEventContent{content: before})
 			}
 			p.state = CollectingToolContent
 			return events, true
-		} else if overlapLen := overlap(p.buffer.String(), toolOpenTag); overlapLen > 0 {
-			beforePartialTag := p.buffer.String()[:len(p.buffer.String())-overlapLen]
-			trailingWhitespaceLen := trailingWhitespaceLen(beforePartialTag)
-			ambiguousStart := len(beforePartialTag) - trailingWhitespaceLen
-
-			unambiguous := p.buffer.String()[:ambiguousStart]
-			ambiguous := p.buffer.String()[ambiguousStart:]
-			p.buffer.Reset()
-			p.buffer.WriteString(ambiguous)
-			if len(unambiguous) > 0 {
-				events = append(events, qwenEventContent{content: unambiguous})
-			}
-			return events, false
-		} else {
-			whitespaceLen := trailingWhitespaceLen(p.buffer.String())
-			ambiguousStart := len(p.buffer.String()) - whitespaceLen
-
-			unambiguous := p.buffer.String()[:ambiguousStart]
-			ambiguous := p.buffer.String()[ambiguousStart:]
-			p.buffer.Reset()
-			p.buffer.WriteString(ambiguous)
-			if len(unambiguous) > 0 {
-				events = append(events, qwenEventContent{content: unambiguous})
-			}
-			return events, false
 		}
+
+		overlapLen := p.buffer.suffixOverlap(toolOpenTag)
+		withhold := overlapLen
+		if overlapLen == 0 {
+			withhold = p.buffer.trailingWhitespace()
+		} else {
+			withhold = p.buffer.withholdBeforeSuffix(overlapLen)
+		}
+		if unambiguous := p.buffer.len() - withhold; unambiguous > 0 {
+			events = append(events, qwenEventContent{content: p.buffer.flush(unambiguous)})
+		}
+		return events, false
+
 	case CollectingToolContent:
-		if strings.Contains(p.buffer.String(), toolCloseTag) {
-			split := strings.SplitN(p.buffer.String(), toolCloseTag, 2)
-			before := split[0] // do we also need to do it to tool calls?
+		if idx := p.buffer.index(toolCloseTag); idx != -1 {
+			before := p.buffer.flush(idx)
 			if len(before) == 0 {
 				slog.Warn("qwen tool call closing tag found but no content before it")
 			}
-
-			after := split[1]
+			p.buffer.discard(len(toolCloseTag))
 			events = append(events, qwenEventRawToolCall{raw: before})
-			p.buffer.Reset()
-			p.buffer.WriteString(after)
 			p.state = ToolCallDoneEatingWhitespace
 			return events, true
-		} else {
-			return events, false
 		}
+		return events, false
+
 	case CollectingThinkingContent:
-		acc := p.buffer.String()
-		thinkingCloseIdx := strings.Index(acc, thinkingCloseTag)
-		toolOpenIdx := strings.Index(acc, toolOpenTag)
+		closeIdx := p.buffer.index(thinkingCloseTag)
+		toolIdx := p.buffer.index(toolOpenTag)
 
 		// If a tool call starts before </think>, treat that as the end of thinking
 		// for parsing purposes and continue in tool-call mode.
-		if toolOpenIdx != -1 && (thinkingCloseIdx == -1 || toolOpenIdx < thinkingCloseIdx) {
-			before, _ := splitAtTag(&p.buffer, toolOpenTag, false)
+		if toolIdx != -1 && (closeIdx == -1 || toolIdx < closeIdx) {
+			before, _ := p.splitAtTag(toolOpenTag, false)
 			if len(before) > 0 {
 				events = append(events, qwenEventThinkingContent{content: before})
 			}
@@ -217,43 +217,31 @@ func (p *Qwen3VLParser) eat() ([]qwenEvent, bool) {
 			return events, true
 		}
 
-		if strings.Contains(acc, thinkingCloseTag) {
-			thinking, remaining := splitAtTag(&p.buffer, thinkingCloseTag, true)
+		if closeIdx != -1 {
+			thinking, _ := p.splitAtTag(thinkingCloseTag, true)
 			if len(thinking) > 0 {
 				events = append(events, qwenEventThinkingContent{content: thinking})
 			}
-			if remaining == "" {
+			if p.buffer.len() == 0 {
 				p.state = ThinkingDoneEatingWhitespace
 			} else {
 				p.state = CollectingContent
 			}
 			return events, true
-		} else if overlapLen := max(overlap(acc, thinkingCloseTag), overlap(acc, toolOpenTag)); overlapLen > 0 {
-			beforePartialTag := acc[:len(acc)-overlapLen]
-			trailingWhitespaceLen := trailingWhitespaceLen(beforePartialTag)
-			ambiguousStart := len(beforePartialTag) - trailingWhitespaceLen
-
-			unambiguous := acc[:ambiguousStart]
-			ambiguous := acc[ambiguousStart:]
-			p.buffer.Reset()
-			p.buffer.WriteString(ambiguous)
-			if len(unambiguous) > 0 {
-				events = append(events, qwenEventThinkingContent{content: unambiguous})
-			}
-			return events, false
-		} else {
-			whitespaceLen := trailingWhitespaceLen(acc)
-			ambiguousStart := len(acc) - whitespaceLen
-
-			unambiguous := acc[:ambiguousStart]
-			ambiguous := acc[ambiguousStart:]
-			p.buffer.Reset()
-			p.buffer.WriteString(ambiguous)
-			if len(unambiguous) > 0 {
-				events = append(events, qwenEventThinkingContent{content: unambiguous})
-			}
-			return events, false
 		}
+
+		overlapLen := max(p.buffer.suffixOverlap(thinkingCloseTag), p.buffer.suffixOverlap(toolOpenTag))
+		withhold := overlapLen
+		if overlapLen == 0 {
+			withhold = p.buffer.trailingWhitespace()
+		} else {
+			withhold = p.buffer.withholdBeforeSuffix(overlapLen)
+		}
+		if unambiguous := p.buffer.len() - withhold; unambiguous > 0 {
+			events = append(events, qwenEventThinkingContent{content: p.buffer.flush(unambiguous)})
+		}
+		return events, false
+
 	case ThinkingDoneEatingWhitespace:
 		return p.eatLeadingWhitespaceAndTransitionTo(CollectingContent)
 	case ToolCallDoneEatingWhitespace:

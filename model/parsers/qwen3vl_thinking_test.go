@@ -212,7 +212,7 @@ func TestQwen3VLThinkingParserStreaming(t *testing.T) {
 			// parser.state = CollectingThinkingContent
 
 			for i, step := range tc.steps {
-				parser.buffer.WriteString(step.input)
+				parser.buffer.write(step.input)
 				gotEvents := parser.parseEvents()
 
 				if len(gotEvents) == 0 && len(step.wantEvents) == 0 {
@@ -443,7 +443,7 @@ func TestQwen3VLThinkingParserWithThinkingPrefill(t *testing.T) {
 			parser.Init([]api.Tool{}, last, nil)
 
 			for i, step := range tc.steps {
-				parser.buffer.WriteString(step.input)
+				parser.buffer.write(step.input)
 				gotEvents := parser.parseEvents()
 
 				if len(gotEvents) == 0 && len(step.wantEvents) == 0 {
@@ -506,7 +506,7 @@ func TestQwen3VLThinkingParserWithNonThinkingPrefill(t *testing.T) {
 			parser.Init([]api.Tool{}, last, nil)
 
 			for i, step := range tc.steps {
-				parser.buffer.WriteString(step.input)
+				parser.buffer.write(step.input)
 				gotEvents := parser.parseEvents()
 
 				if len(gotEvents) == 0 && len(step.wantEvents) == 0 {
@@ -539,7 +539,7 @@ func TestQwen3VLThinkingParserStreamingAssistantPrefillContent(t *testing.T) {
 	}
 
 	for i, s := range steps {
-		parser.buffer.WriteString(s.input)
+		parser.buffer.write(s.input)
 		gotEvents := parser.parseEvents()
 		if len(gotEvents) == 0 && len(s.wantEvents) == 0 {
 			continue
@@ -756,7 +756,7 @@ func TestQwen3VLThinkingWhitespaceHandling(t *testing.T) {
 			parser.Init([]api.Tool{}, nil, nil)
 
 			for i, step := range tc.steps {
-				parser.buffer.WriteString(step.input)
+				parser.buffer.write(step.input)
 				gotEvents := parser.parseEvents()
 
 				if len(gotEvents) == 0 && len(step.wantEvents) == 0 {
@@ -865,7 +865,7 @@ func TestQwen3VLToolCallWhitespaceHandling(t *testing.T) {
 			parser.Init([]api.Tool{}, tc.prefillMsg, nil)
 
 			for i, step := range tc.steps {
-				parser.buffer.WriteString(step.input)
+				parser.buffer.write(step.input)
 				gotEvents := parser.parseEvents()
 
 				if len(gotEvents) == 0 && len(step.wantEvents) == 0 {

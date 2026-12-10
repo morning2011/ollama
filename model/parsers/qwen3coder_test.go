@@ -361,7 +361,7 @@ func TestQwenParserStreaming(t *testing.T) {
 			parser := Qwen3CoderParser{}
 
 			for i, step := range tc.steps {
-				parser.acc.WriteString(step.input)
+				parser.acc.write(step.input)
 				gotEvents := parser.parseEvents()
 
 				if len(gotEvents) == 0 && len(step.wantEvents) == 0 {

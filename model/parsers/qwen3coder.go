@@ -30,9 +30,11 @@ const (
 
 type Qwen3CoderParser struct {
 	state     qwenParserState
-	acc       strings.Builder
+	acc       streamBuffer
 	tools     []api.Tool
 	callIndex int
+	// scratch is reused across Add calls to avoid per-chunk event allocations.
+	scratch []qwenEvent
 }
 
 func (p *Qwen3CoderParser) HasToolSupport() bool {
@@ -57,23 +59,25 @@ func (p *Qwen3CoderParser) PreservedTokens() []string {
 func (p *Qwen3CoderParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.tools = tools
 	p.callIndex = 0
+	p.acc.reset()
+	p.scratch = p.scratch[:0]
+	p.state = qwenParserState_LookingForToolStart
 	return tools // Qwen doesn't modify tools
 }
 
 func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
-	p.acc.WriteString(s)
+	p.acc.write(s)
 
 	events := p.parseEvents()
 	if done {
 		switch p.state {
 		case qwenParserState_LookingForToolStart:
-			if p.acc.Len() > 0 {
-				events = append(events, qwenEventContent{content: p.acc.String()})
+			if p.acc.len() > 0 {
+				events = append(events, qwenEventContent{content: p.acc.flushAll()})
 			}
 		case qwenParserState_CollectingToolContent:
-			events = append(events, qwenEventContent{content: toolOpenTag + p.acc.String()})
+			events = append(events, qwenEventContent{content: toolOpenTag + p.acc.flushAll()})
 		}
-		p.acc.Reset()
 		p.state = qwenParserState_LookingForToolStart
 	}
 
@@ -102,7 +106,7 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 }
 
 func (p *Qwen3CoderParser) parseEvents() []qwenEvent {
-	var all []qwenEvent
+	all := p.scratch[:0]
 
 	keepLooping := true
 	for keepLooping {
@@ -113,8 +117,10 @@ func (p *Qwen3CoderParser) parseEvents() []qwenEvent {
 		}
 	}
 
+	p.scratch = all
+
 	if len(all) > 0 {
-		slog.Log(context.TODO(), logutil.LevelTrace, "qwen events parsed", "events", all, "state", p.state, "acc", p.acc.String())
+		slog.Log(context.TODO(), logutil.LevelTrace, "qwen events parsed", "events", all, "state", p.state, "acc", string(p.acc.pending()))
 	}
 
 	return all
@@ -145,76 +151,61 @@ func (qwenEventRawToolCall) isQwenEvent() {}
 // eat consumes the parser's buffer, and returns a list of any unambiguous
 // events from the current parser state. If the parser transitions to another
 // state, it may have additional events to emit on the next call, which is what
-// the second return value indicates
+// the second return value indicates.
+//
+// All scans run against streamBuffer's search anchor, so bytes already vetted
+// by previous Add calls are never rescanned: parsing is linear in total input
+// size regardless of how many chunks it arrives in.
 func eat(p *Qwen3CoderParser) ([]qwenEvent, bool) {
 	var events []qwenEvent
 
 	switch p.state {
 	case qwenParserState_LookingForToolStart:
-		if strings.Contains(p.acc.String(), toolOpenTag) {
+		if idx := p.acc.index(toolOpenTag); idx != -1 {
 			// we found a full tool open tag, so we can emit the content before the
 			// tag, being sure to trim any trailing whitespace
-			split := strings.SplitN(p.acc.String(), toolOpenTag, 2)
-			before := split[0]
-			before = strings.TrimRightFunc(before, unicode.IsSpace)
+			before := strings.TrimRightFunc(p.acc.flush(idx), unicode.IsSpace)
+			p.acc.discard(len(toolOpenTag))
 			if len(before) > 0 {
 				events = append(events, qwenEventContent{content: before})
 			}
-			after := split[1]
-			p.acc.Reset()
-			p.acc.WriteString(after)
 			p.state = qwenParserState_CollectingToolContent
 			return events, true
-		} else if overlap := overlap(p.acc.String(), toolOpenTag); overlap > 0 {
-			// we found a partial tool open tag, so we can emit the unambiguous part,
-			// which is the (trailing-whitespace trimmed) content before the partial
-			// tool open tag
-			beforePartialTag := p.acc.String()[:len(p.acc.String())-overlap]
-			trailingWhitespaceLen := trailingWhitespaceLen(beforePartialTag)
-			ambiguousStart := len(beforePartialTag) - trailingWhitespaceLen
-			unambiguous := p.acc.String()[:ambiguousStart]
-			ambiguous := p.acc.String()[ambiguousStart:]
-			p.acc.Reset()
-			p.acc.WriteString(ambiguous)
-			if len(unambiguous) > 0 {
-				events = append(events, qwenEventContent{content: unambiguous})
-			}
-			return events, false
-		} else {
-			// we found content that is entirely not a tool call. We should withhold
-			// any trailing whitespace in case this is the end of the content
-			whitespaceLen := trailingWhitespaceLen(p.acc.String())
-			ambiguousStart := len(p.acc.String()) - whitespaceLen
-			unambiguous := p.acc.String()[:ambiguousStart]
-			ambiguous := p.acc.String()[ambiguousStart:]
-			p.acc.Reset()
-			p.acc.WriteString(ambiguous)
-			if len(unambiguous) > 0 {
-				events = append(events, qwenEventContent{content: unambiguous})
-			}
-			return events, false
 		}
+
+		// no full tag: withhold a suffix that could still turn into one. A
+		// partial tag keeps the whitespace directly in front of it buffered too,
+		// so a later real tag can have its leading whitespace trimmed.
+		overlapLen := p.acc.suffixOverlap(toolOpenTag)
+		withhold := overlapLen
+		if overlapLen == 0 {
+			withhold = p.acc.trailingWhitespace()
+		} else {
+			withhold = p.acc.withholdBeforeSuffix(overlapLen)
+		}
+		if unambiguous := p.acc.len() - withhold; unambiguous > 0 {
+			events = append(events, qwenEventContent{content: p.acc.flush(unambiguous)})
+		}
+		return events, false
+
 	case qwenParserState_CollectingToolContent:
-		if strings.Contains(p.acc.String(), toolCloseTag) {
-			split := strings.SplitN(p.acc.String(), toolCloseTag, 2)
-			before := split[0]
+		if idx := p.acc.index(toolCloseTag); idx != -1 {
+			before := p.acc.flush(idx)
 			if len(before) == 0 {
 				slog.Warn("qwen tool call closing tag found but no content before it")
 			}
 			// remove any whitespace between the tool call and any content after it
-			after := strings.TrimLeftFunc(split[1], unicode.IsSpace)
-			p.acc.Reset()
-			p.acc.WriteString(after)
+			p.acc.discard(len(toolCloseTag))
+			p.acc.trimLeftWhitespace()
 			events = append(events, qwenEventRawToolCall{raw: before})
 			p.state = qwenParserState_LookingForToolStart
 			return events, true
-		} else {
-			// note that we don't need to check the overlap here because we only plan
-			// on parsing the tool call once we see the full closing tag. We don't
-			// stream back the unparsed tool content, so there's no need to be eager
-			// here
-			return events, false
 		}
+		// note that we don't need to check the overlap here because we only plan
+		// on parsing the tool call once we see the full closing tag. We don't
+		// stream back the unparsed tool content, so there's no need to be eager
+		// here
+		return events, false
 	default:
 		panic("unreachable")
 	}

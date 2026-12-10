@@ -1,6 +1,7 @@
 package parsers
 
 import (
+	"bytes"
 	"context"
 	"log/slog"
 	"strings"
@@ -30,7 +31,7 @@ type Qwen35Parser struct {
 	toolParser Qwen3CoderParser
 
 	state  qwen35ParserState
-	buffer strings.Builder
+	buffer streamBuffer
 	// Some checkpoints may emit an explicit leading <think> even when the
 	// prompt already opened thinking. Strip at most one such tag.
 	allowLeadingThinkOpenTag bool
@@ -38,6 +39,8 @@ type Qwen35Parser struct {
 	// closedThinkPrefill continues every final assistant turn as content: its
 	// renderer closes the think block even when the turn has no content.
 	closedThinkPrefill bool
+	// scratch is reused across Add calls to avoid per-chunk event allocations.
+	scratch []qwen35Event
 }
 
 func (p *Qwen35Parser) HasToolSupport() bool {
@@ -65,7 +68,8 @@ func (p *Qwen35Parser) PreservedTokens() []string {
 }
 
 func (p *Qwen35Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
-	p.buffer.Reset()
+	p.buffer.reset()
+	p.scratch = p.scratch[:0]
 	p.toolParser = Qwen3CoderParser{}
 	p.toolParser.Init(tools, nil, nil)
 
@@ -105,7 +109,7 @@ type qwen35EventThinkingContent struct {
 func (qwen35EventThinkingContent) isQwen35Event() {}
 
 func (p *Qwen35Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
-	p.buffer.WriteString(s)
+	p.buffer.write(s)
 	events := p.parseEvents()
 
 	var contentSb strings.Builder
@@ -129,7 +133,7 @@ func (p *Qwen35Parser) Add(s string, done bool) (content string, thinking string
 }
 
 func (p *Qwen35Parser) parseEvents() []qwen35Event {
-	var all []qwen35Event
+	all := p.scratch[:0]
 
 	keepLooping := true
 	for keepLooping {
@@ -140,50 +144,61 @@ func (p *Qwen35Parser) parseEvents() []qwen35Event {
 		}
 	}
 
+	p.scratch = all
+
 	if len(all) > 0 {
-		slog.Log(context.TODO(), logutil.LevelTrace, "qwen3.5 events parsed", "events", all, "state", p.state, "buffer", p.buffer.String())
+		slog.Log(context.TODO(), logutil.LevelTrace, "qwen3.5 events parsed", "events", all, "state", p.state, "buffer", string(p.buffer.pending()))
 	}
 
 	return all
 }
 
 func (p *Qwen35Parser) splitAtTag(tag string, trimAfter bool) (string, string) {
-	return splitAtTag(&p.buffer, tag, trimAfter)
+	idx := p.buffer.index(tag)
+	if idx < 0 {
+		return strings.TrimRightFunc(p.buffer.flushAll(), unicode.IsSpace), ""
+	}
+	before := p.buffer.flush(idx)
+	p.buffer.discard(len(tag))
+	if trimAfter {
+		p.buffer.trimLeftWhitespace()
+	}
+	return strings.TrimRightFunc(before, unicode.IsSpace), string(p.buffer.pending())
 }
 
 func (p *Qwen35Parser) eatLeadingWhitespaceAndTransitionTo(nextState qwen35ParserState) ([]qwen35Event, bool) {
-	trimmed := strings.TrimLeftFunc(p.buffer.String(), unicode.IsSpace)
-	p.buffer.Reset()
-	if trimmed == "" {
+	if p.buffer.len() == 0 {
+		return nil, false
+	}
+	if p.buffer.trimLeftWhitespace(); p.buffer.len() == 0 {
 		return nil, false
 	}
 	p.state = nextState
-	p.buffer.WriteString(trimmed)
 	return nil, true
 }
 
 // maybeConsumeLeadingThinkOpenTag handles a single optional leading <think> tag.
 // Returns (handled, shouldContinueParsingNow).
-func (p *Qwen35Parser) maybeConsumeLeadingThinkOpenTag(acc string) (bool, bool) {
+func (p *Qwen35Parser) maybeConsumeLeadingThinkOpenTag() (bool, bool) {
 	if !p.allowLeadingThinkOpenTag {
 		return false, false
 	}
 
-	trimmed := strings.TrimLeftFunc(acc, unicode.IsSpace)
-	if strings.HasPrefix(trimmed, qwen35ThinkingOpenTag) {
-		after := strings.TrimPrefix(trimmed, qwen35ThinkingOpenTag)
-		after = strings.TrimLeftFunc(after, unicode.IsSpace)
-		p.buffer.Reset()
-		p.buffer.WriteString(after)
+	leading := p.buffer.leadingNonWhitespace()
+	trimmed := p.buffer.pending()[leading:]
+	if bytes.HasPrefix(trimmed, []byte(qwen35ThinkingOpenTag)) {
+		p.buffer.trimLeftWhitespace()
+		p.buffer.discard(len(qwen35ThinkingOpenTag))
+		p.buffer.trimLeftWhitespace()
 		p.allowLeadingThinkOpenTag = false
-		p.trimLeadingThinkingSpace = after == ""
-		if after == "" {
+		p.trimLeadingThinkingSpace = p.buffer.len() == 0
+		if p.buffer.len() == 0 {
 			return true, false
 		}
 		return true, true
 	}
 
-	if strings.HasPrefix(qwen35ThinkingOpenTag, trimmed) {
+	if len(trimmed) <= len(qwen35ThinkingOpenTag) && bytes.Equal(trimmed, []byte(qwen35ThinkingOpenTag[:len(trimmed)])) {
 		return true, false
 	}
 
@@ -196,63 +211,57 @@ func (p *Qwen35Parser) eat() ([]qwen35Event, bool) {
 
 	switch p.state {
 	case qwen35ParserStateCollectingThinking:
-		acc := p.buffer.String()
-
-		if handled, continueNow := p.maybeConsumeLeadingThinkOpenTag(acc); handled {
+		if handled, continueNow := p.maybeConsumeLeadingThinkOpenTag(); handled {
 			return events, continueNow
 		}
 		if p.trimLeadingThinkingSpace {
-			acc = strings.TrimLeftFunc(acc, unicode.IsSpace)
-			p.buffer.Reset()
-			p.buffer.WriteString(acc)
-			if acc == "" {
+			p.buffer.trimLeftWhitespace()
+			if p.buffer.len() == 0 {
 				return events, false
 			}
 			p.trimLeadingThinkingSpace = false
 		}
 
-		if strings.Contains(acc, qwen35ThinkingCloseTag) {
-			thinking, remaining := p.splitAtTag(qwen35ThinkingCloseTag, true)
+		closeIdx := p.buffer.index(qwen35ThinkingCloseTag)
+
+		if closeIdx != -1 {
+			thinking, _ := p.splitAtTag(qwen35ThinkingCloseTag, true)
 			if len(thinking) > 0 {
 				events = append(events, qwen35EventThinkingContent{content: thinking})
 			}
-			if remaining == "" {
+			if p.buffer.len() == 0 {
 				p.state = qwen35ParserStateThinkingDoneEatingWhitespace
 			} else {
 				p.state = qwen35ParserStateCollectingContent
 			}
 			return events, true
-		} else if overlapLen := max(overlap(acc, qwen35ThinkingCloseTag), overlap(acc, qwen35ToolCallOpenTag)); overlapLen > 0 {
-			beforePartialTag := acc[:len(acc)-overlapLen]
-			trailingWsLen := trailingWhitespaceLen(beforePartialTag)
-			ambiguousStart := len(beforePartialTag) - trailingWsLen
+		}
 
-			unambiguous := acc[:ambiguousStart]
-			ambiguous := acc[ambiguousStart:]
-			p.buffer.Reset()
-			p.buffer.WriteString(ambiguous)
-			if len(unambiguous) > 0 {
-				events = append(events, qwen35EventThinkingContent{content: unambiguous})
+		overlapLen := max(p.buffer.suffixOverlap(qwen35ThinkingCloseTag), p.buffer.suffixOverlap(qwen35ToolCallOpenTag))
+		if overlapLen > 0 {
+			withhold := p.buffer.withholdBeforeSuffix(overlapLen)
+			if unambiguous := p.buffer.len() - withhold; unambiguous > 0 {
+				events = append(events, qwen35EventThinkingContent{content: p.buffer.flush(unambiguous)})
 			}
 			return events, false
-		} else if strings.Contains(acc, qwen35ToolCallOpenTag) {
-			// qwen3.5:9b model forgets sometimes to use </think> tag before the <tool_call> block starts
-			// this condition ends the Think block and continues with the <tool_call> when the tag
-			// is found
+		}
+
+		// qwen3.5:9b model forgets sometimes to use </think> tag before the <tool_call> block starts
+		// this condition ends the Think block and continues with the <tool_call> when the tag
+		// is found. Only reachable when the tag is fully present (a partial suffix
+		// was handled above), matching the original branch order.
+		if toolIdx := p.buffer.index(qwen35ToolCallOpenTag); toolIdx != -1 {
 			thinking, tooling := p.splitAtTag(qwen35ToolCallOpenTag, true)
-			p.buffer.Reset()
-			p.buffer.WriteString(thinking + qwen35ThinkingCloseTag + qwen35ToolCallOpenTag + tooling)
+			// Rebuild as: thinking + </think><tool_call> + remainder, so a later
+			// pass closes thinking and routes the tool block to the content parser.
+			p.buffer.reset()
+			p.buffer.write(thinking + qwen35ThinkingCloseTag + qwen35ToolCallOpenTag + tooling)
 			return events, true
 		}
 
-		whitespaceLen := trailingWhitespaceLen(acc)
-		ambiguousStart := len(acc) - whitespaceLen
-		unambiguous := acc[:ambiguousStart]
-		ambiguous := acc[ambiguousStart:]
-		p.buffer.Reset()
-		p.buffer.WriteString(ambiguous)
-		if len(unambiguous) > 0 {
-			events = append(events, qwen35EventThinkingContent{content: unambiguous})
+		withhold := p.buffer.trailingWhitespace()
+		if unambiguous := p.buffer.len() - withhold; unambiguous > 0 {
+			events = append(events, qwen35EventThinkingContent{content: p.buffer.flush(unambiguous)})
 		}
 		return events, false
 
@@ -260,12 +269,11 @@ func (p *Qwen35Parser) eat() ([]qwen35Event, bool) {
 		return p.eatLeadingWhitespaceAndTransitionTo(qwen35ParserStateCollectingContent)
 
 	case qwen35ParserStateCollectingContent:
-		if p.buffer.Len() == 0 {
+		if p.buffer.len() == 0 {
 			return events, false
 		}
 
-		content := p.buffer.String()
-		p.buffer.Reset()
+		content := p.buffer.flushAll()
 		if len(content) > 0 {
 			events = append(events, qwen35EventContent{content: content})
 		}

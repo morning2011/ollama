@@ -202,7 +202,7 @@ func TestQwen3VLNonThinkingParserStreaming(t *testing.T) {
 			parser.Init([]api.Tool{}, nil, nil)
 
 			for i, step := range tc.steps {
-				parser.buffer.WriteString(step.input)
+				parser.buffer.write(step.input)
 				gotEvents := parser.parseEvents()
 
 				if len(gotEvents) == 0 && len(step.wantEvents) == 0 {
@@ -564,7 +564,7 @@ func TestQwenOldParserStreaming(t *testing.T) {
 			parser.Init([]api.Tool{}, nil, nil)
 
 			for i, step := range tc.steps {
-				parser.buffer.WriteString(step.input)
+				parser.buffer.write(step.input)
 				gotEvents := parser.parseEvents()
 
 				if len(gotEvents) == 0 && len(step.wantEvents) == 0 {
@@ -871,7 +871,7 @@ func TestQwen3VLNonThinkingToolCallWhitespaceHandling(t *testing.T) {
 			parser.Init([]api.Tool{}, nil, nil)
 
 			for i, step := range tc.steps {
-				parser.buffer.WriteString(step.input)
+				parser.buffer.write(step.input)
 				gotEvents := parser.parseEvents()
 
 				if len(gotEvents) == 0 && len(step.wantEvents) == 0 {
